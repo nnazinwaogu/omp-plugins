@@ -1,0 +1,19 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "nnazm-omp-plugins",
+  "owner": { "name": "nnazm" },
+  "metadata": {
+    "description": "Personal omp plugins",
+    "version": "0.1.0",
+    "pluginRoot": "plugins"
+  },
+  "plugins": [
+    {
+      "name": "transcript-peek",
+      "source": "./transcript-peek",
+      "description": "Read-only transcript browser",
+      "version": "0.1.0",
+      "category": "productivity"
+    }
+  ]
+}

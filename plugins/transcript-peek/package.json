@@ -1,0 +1,8 @@
+{
+  "name": "omp-transcript-peek",
+  "version": "0.1.0",
+  "private": true,
+  "omp": {
+    "extensions": ["./src/index.ts"]
+  }
+}
