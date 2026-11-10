@@ -507,6 +507,24 @@ class TranscriptBrowser implements Component {
 		this.#previewTop = 0;
 	}
 
+	/**
+	 * Move to the nearest `user` or `assistant` row past the selection, skipping
+	 * whatever trace rows the toggles are showing.
+	 *
+	 * @param step `-1` for the previous anchor, `1` for the next. Stops at the
+	 * ends rather than wrapping, so a jump never teleports across the transcript.
+	 */
+	#jump(step: -1 | 1): void {
+		for (let index = this.#selected + step; index >= 0 && index < this.#visible.length; index += step) {
+			const row = this.#visible[index];
+			if (row?.role === "user" || row?.role === "assistant") {
+				this.#selected = index;
+				this.#previewTop = 0;
+				return;
+			}
+		}
+	}
+
 	#scroll(delta: number): void {
 		const max = Math.max(0, this.#wrapped().length - this.#bodyHeight());
 		this.#previewTop = Math.max(0, Math.min(max, this.#previewTop + delta));
@@ -604,7 +622,7 @@ class TranscriptBrowser implements Component {
 			this.#pad(
 				this.#filtering
 					? "Type to filter · Backspace · Esc clear"
-					: "Up/Down · PgUp/PgDn · Enter expand · / filter · t tools · k thinking · Esc close",
+					: "Up/Down · PgUp/PgDn · [ ] jump · Enter expand · / filter · t/k kinds · Esc close",
 				width,
 			),
 		);
@@ -682,6 +700,11 @@ class TranscriptBrowser implements Component {
 		if (matchesKey(data, "end")) {
 			this.#selected = Math.max(0, this.#visible.length - 1);
 			this.#previewTop = 0;
+			this.#requestRender();
+			return;
+		}
+		if (data === "[" || data === "]") {
+			this.#jump(data === "[" ? -1 : 1);
 			this.#requestRender();
 			return;
 		}
