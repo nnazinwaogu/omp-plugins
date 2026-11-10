@@ -6,23 +6,39 @@
  * `sessionManager.getBranch()`, so opening, navigating and closing it leaves the
  * session file, the leaf and the editor exactly as they were.
  *
- * Listed: `user`/`assistant` text messages, displayed `custom_message` entries,
- * and `branch_summary`/`compaction` summaries. Tool calls and tool results are
- * not listed. Entries come from `getBranch()`, so an assistant turn still
- * streaming appears once it is persisted at turn end.
+ * Listed, one row per unit: the user's message, each thinking block, each tool
+ * call (with its result merged in when the branch has one), and the assistant's
+ * answer text. Displayed `custom_message` entries and `branch_summary`/
+ * `compaction` summaries keep their single row. Entries come from `getBranch()`,
+ * so an assistant turn still streaming appears once it is persisted at turn end.
+ *
+ * Folding, because a long agentic branch is thousands of rows otherwise: tool
+ * and thinking rows are hidden until `t`/`k`, consecutive calls to one tool
+ * collapse into `name ×N`, and the preview shows `MAX_PREVIEW_LINES` lines until
+ * `Enter` expands the selected row.
  */
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { Component, Theme } from "@oh-my-pi/pi-tui";
 import { matchesKey, replaceTabs, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
 
-const MAX_TEXT_CHARS = 20_000;
+/** Characters kept from one row before it is abbreviated. */
+const MAX_ROW_CHARS = 40_000;
 const COMMAND_NAME = "peek";
 /** Rows the frame spends outside the body: header, pane header, footer. */
 const CHROME_ROWS = 3;
 /** Narrowest preview pane worth drawing; the list yields width to keep it. */
 const MIN_PREVIEW_WIDTH = 10;
+/** Preview lines shown for one row before `Enter` expands it. */
+const MAX_PREVIEW_LINES = 8;
 
-type PeekRole = "user" | "assistant" | "custom" | "summary";
+/**
+ * Kinds folded away when the overlay opens. Module state, so a second `/peek`
+ * in the same process keeps the last choice instead of resetting.
+ */
+let showTools = false;
+let showThinking = false;
+
+type PeekRole = "user" | "assistant" | "custom" | "summary" | "thinking" | "tool";
 
 interface PeekMessage {
 	id: string;
@@ -31,6 +47,12 @@ interface PeekMessage {
 	text: string;
 	/** Lower-cased `role time text`, matched against every filter token. */
 	search: string;
+	/** Tool name, set on tool rows so consecutive calls can be folded. */
+	tool?: string;
+	/** Calls folded into this `name ×N` row, restored when it is expanded. */
+	members?: PeekMessage[];
+	/** Tool and thinking calls in a user row's turn, for the folded summary. */
+	detail?: { tool: number; thinking: number };
 }
 
 /**
@@ -41,7 +63,13 @@ interface BranchEntry {
 	id: string;
 	type: string;
 	timestamp: string;
-	message?: { role?: string; content?: unknown };
+	message?: {
+		role?: string;
+		content?: unknown;
+		toolCallId?: unknown;
+		toolName?: unknown;
+		isError?: unknown;
+	};
 	content?: unknown;
 	customType?: string;
 	display?: boolean;
@@ -68,43 +96,250 @@ function contentText(content: unknown): string | undefined {
 	return parts.join("\n");
 }
 
+/** Result text folded into the row of the tool call it answers. */
+interface ToolResultSummary {
+	text: string;
+	isError: boolean;
+}
+
 /**
- * Project one branch entry onto the browser's message model.
+ * Abbreviate a row that exceeds the pane budget.
+ *
+ * @param text Composed row text.
+ * @returns The text, or its first `MAX_ROW_CHARS` characters plus a marker.
+ */
+function capRow(text: string): string {
+	return text.length > MAX_ROW_CHARS ? `${text.slice(0, MAX_ROW_CHARS)}\n[truncated]` : text;
+}
+
+/**
+ * Fields read from one content block of a persisted message. Everything is
+ * optional and `unknown`: entries are JSON on disk, so each read is narrowed.
+ */
+interface ContentBlock {
+	type?: unknown;
+	text?: unknown;
+	thinking?: unknown;
+	id?: unknown;
+	name?: unknown;
+	arguments?: unknown;
+	intent?: unknown;
+}
+
+/**
+ * One-line label for a tool call: its reported intent, else the parsed `i`
+ * argument, else the arguments text.
+ *
+ * @param block `toolCall` content block.
+ */
+function toolSummary(block: ContentBlock): string {
+	const { intent } = block;
+	if (typeof intent === "string" && intent.trim()) return intent.trim();
+	if (typeof block.arguments === "string") {
+		try {
+			const parsed: unknown = JSON.parse(block.arguments);
+			const i = typeof parsed === "object" && parsed !== null && "i" in parsed ? parsed.i : undefined;
+			if (typeof i === "string" && i.trim()) return i.trim();
+		} catch {
+			// Older providers persist a Python repr, which is not JSON; fall through to the raw text.
+		}
+	}
+	return String(block.arguments ?? "").replace(/\s+/g, " ").slice(0, 80);
+}
+
+/**
+ * Arguments pretty-printed for the preview pane. JSON is indented; anything
+ * else (a Python repr, for example) is shown verbatim.
+ *
+ * @param args Raw `arguments` value from a `toolCall` block.
+ */
+function prettyArguments(args: unknown): string {
+	if (typeof args === "string") {
+		try {
+			return JSON.stringify(JSON.parse(args), null, 2);
+		} catch {
+			return args;
+		}
+	}
+	return JSON.stringify(args, null, 2) ?? String(args);
+}
+
+/**
+ * One tool call as a row: head line, arguments, then the merged result.
+ *
+ * @param block `toolCall` content block.
+ * @param result Result entry that answers this call, when the branch has one.
+ */
+function toolRowText(block: ContentBlock, result: ToolResultSummary | undefined): string {
+	const text = `${String(block.name)} · ${toolSummary(block)}\n\n${prettyArguments(block.arguments)}`;
+	if (!result) return text;
+	const body = result.text.trim();
+	// NOTE: literal markers are matched by the list's filter (`result error`).
+	return result.isError ? `${text}\n\n[result error] ${body}` : `${text}\n\n[result] ${body}`;
+}
+
+/**
+ * Rows for one branch entry, in block order.
  *
  * @param entry Persisted branch entry.
- * @returns The listable message, or `undefined` for entries the browser hides
- * (tool traffic, bookkeeping entries, empty text, `display: false` custom text).
+ * @param results Tool results on the branch, keyed by `toolCallId`.
+ * @param callIds Tool call ids present on the branch, for orphan detection.
+ * @returns The rows this entry contributes; empty for entries the browser hides.
  */
-function toMessage(entry: BranchEntry): PeekMessage | undefined {
-	let role: PeekRole;
-	let raw: string | undefined;
-	switch (entry.type) {
-		case "message": {
-			const messageRole = entry.message?.role;
-			if (messageRole !== "user" && messageRole !== "assistant") return undefined;
-			role = messageRole;
-			raw = contentText(entry.message?.content);
-			break;
-		}
-		case "custom_message":
-			if (entry.display === false) return undefined;
-			role = "custom";
-			raw = contentText(entry.content);
-			break;
-		case "branch_summary":
-		case "compaction":
-			role = "summary";
-			raw = entry.summary;
-			break;
-		default:
-			return undefined;
-	}
-	const text = raw?.trim();
-	if (!text) return undefined;
-	const clipped = text.length > MAX_TEXT_CHARS ? `${text.slice(0, MAX_TEXT_CHARS)}\n[truncated]` : text;
+function toMessages(
+	entry: BranchEntry,
+	results: Map<string, ToolResultSummary>,
+	callIds: Set<string>,
+): PeekMessage[] {
 	// ISO 8601 `YYYY-MM-DDTHH:MM:SS...`: columns 11..18 are the UTC wall clock.
 	const time = entry.timestamp.slice(11, 19);
-	return { id: entry.id, role, time, text: clipped, search: `${role} ${time} ${clipped}`.toLowerCase() };
+	const rows: PeekMessage[] = [];
+	const makeRow = (id: string, role: PeekRole, raw: string | undefined): PeekMessage | undefined => {
+		const text = raw?.trim();
+		if (!text) return undefined;
+		const clipped = capRow(text);
+		return { id, role, time, text: clipped, search: `${role} ${time} ${clipped}`.toLowerCase() };
+	};
+	const push = (id: string, role: PeekRole, raw: string | undefined): void => {
+		const row = makeRow(id, role, raw);
+		if (row) rows.push(row);
+	};
+	const pushTool = (id: string, raw: string | undefined, tool: string): void => {
+		const row = makeRow(id, "tool", raw);
+		if (!row) return;
+		row.tool = tool;
+		rows.push(row);
+	};
+
+	switch (entry.type) {
+		case "message": {
+			const message = entry.message;
+			const messageRole = message?.role;
+			if (messageRole === "user") {
+				push(entry.id, "user", contentText(message?.content));
+				return rows;
+			}
+			if (messageRole === "assistant") {
+				const blocks = Array.isArray(message?.content) ? message.content : [];
+				const texts: string[] = [];
+				let textSlot = -1;
+				let textBlock = -1;
+				blocks.forEach((block, index) => {
+					if (typeof block !== "object" || block === null) return;
+					// Persisted JSON: object-ness is checked above, fields are narrowed at each read.
+					const typed = block as ContentBlock;
+					if (typed.type === "thinking") {
+						push(`${entry.id}#${index}`, "thinking", typeof typed.thinking === "string" ? typed.thinking : undefined);
+					} else if (typed.type === "toolCall") {
+						pushTool(`${entry.id}#${index}`, toolRowText(typed, results.get(String(typed.id))), String(typed.name));
+					} else if (typed.type === "text") {
+						if (textSlot < 0) {
+							textSlot = rows.length;
+							textBlock = index;
+						}
+						if (typeof typed.text === "string") texts.push(typed.text);
+					}
+				});
+				// The answer lands at its first text block, so a turn that reasons, calls a
+				// tool and then answers keeps the answer after the tool rows.
+				if (textSlot >= 0) {
+					const row = makeRow(`${entry.id}#${textBlock}`, "assistant", texts.join("\n"));
+					if (row) rows.splice(textSlot, 0, row);
+				}
+				return rows;
+			}
+			if (messageRole === "toolResult") {
+				// A result whose call is on the branch is folded into that call's row.
+				const callId = typeof message?.toolCallId === "string" ? String(message.toolCallId) : "";
+				if (callIds.has(callId)) return rows;
+				const body = contentText(message?.content)?.trim();
+				if (!body) return rows;
+				const name = String(message?.toolName ?? "");
+				const marker = message?.isError === true ? `[result error ${name}]` : `[result ${name}]`;
+				pushTool(entry.id, `${marker} ${body}`, name);
+				return rows;
+			}
+			return rows;
+		}
+		case "custom_message":
+			if (entry.display === false) return rows;
+			push(entry.id, "custom", contentText(entry.content));
+			return rows;
+		case "branch_summary":
+		case "compaction":
+			push(entry.id, "summary", entry.summary);
+			return rows;
+		default:
+			return rows;
+	}
+}
+
+/**
+ * Collapse each run of consecutive calls to one tool into a `name ×N` row.
+ *
+ * @param rows Branch rows, oldest first.
+ * @returns Rows in order, where a same-tool run is one row holding its members.
+ */
+function mergeToolRuns(rows: readonly PeekMessage[]): PeekMessage[] {
+	const merged: PeekMessage[] = [];
+	let run: PeekMessage[] = [];
+	const flush = (): void => {
+		const first = run[0];
+		if (!first) return;
+		if (run.length === 1) merged.push(first);
+		else {
+			const tool = first.tool ?? "tool";
+			merged.push({
+				id: `${first.id}+${run.length}`,
+				role: "tool",
+				time: first.time,
+				tool,
+				text: `${tool} ×${run.length}\n\n${run.map(row => row.text).join("\n\n")}`,
+				search: run.map(row => row.search).join("\n"),
+				members: run,
+			});
+		}
+		run = [];
+	};
+	for (const row of rows) {
+		if (row.role === "tool" && row.tool) {
+			if (run.length > 0 && run[0]?.tool !== row.tool) flush();
+			run.push(row);
+			continue;
+		}
+		flush();
+		merged.push(row);
+	}
+	flush();
+	return merged;
+}
+
+/**
+ * Attach each turn's tool and thinking counts to its user row.
+ *
+ * @param rows Rows to annotate in place. Rows before the first user row belong
+ * to no turn and keep `detail` unset.
+ */
+function annotateTurns(rows: readonly PeekMessage[]): void {
+	let current: PeekMessage | undefined;
+	let tool = 0;
+	let thinking = 0;
+	const flush = (): void => {
+		if (current) current.detail = { tool, thinking };
+	};
+	for (const row of rows) {
+		if (row.role === "user") {
+			flush();
+			current = row;
+			tool = 0;
+			thinking = 0;
+			continue;
+		}
+		if (!current) continue;
+		if (row.role === "tool") tool += row.members?.length ?? 1;
+		else if (row.role === "thinking") thinking += 1;
+	}
+	flush();
 }
 
 /**
@@ -113,24 +348,51 @@ function toMessage(entry: BranchEntry): PeekMessage | undefined {
  * @param entries Entries from `sessionManager.getBranch()`, root first.
  */
 function collectMessages(entries: readonly BranchEntry[]): PeekMessage[] {
-	const messages: PeekMessage[] = [];
+	// Pass 1 indexes tool results and call ids so pass 2 can pair them by id
+	// regardless of where the result sits relative to its call.
+	const results = new Map<string, ToolResultSummary>();
+	const callIds = new Set<string>();
 	for (const entry of entries) {
-		const message = toMessage(entry);
-		if (message) messages.push(message);
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		if (message?.role === "toolResult") {
+			if (typeof message.toolCallId === "string") {
+				results.set(message.toolCallId, {
+					text: contentText(message.content) ?? "",
+					isError: message.isError === true,
+				});
+			}
+			continue;
+		}
+		if (!Array.isArray(message?.content)) continue;
+		for (const block of message.content) {
+			if (typeof block !== "object" || block === null) continue;
+			// Persisted JSON: object-ness is checked above, fields are narrowed at each read.
+			const typed = block as ContentBlock;
+			if (typed.type === "toolCall" && typeof typed.id === "string") callIds.add(typed.id);
+		}
 	}
-	return messages;
+	const rows: PeekMessage[] = [];
+	for (const entry of entries) rows.push(...toMessages(entry, results, callIds));
+	const merged = mergeToolRuns(rows);
+	annotateTurns(merged);
+	return merged;
 }
 
 /** Two-pane read-only viewer: message list on the left, full text on the right. */
 class TranscriptBrowser implements Component {
 	#items: PeekMessage[];
-	#visible: PeekMessage[];
+	#visible: PeekMessage[] = [];
 	#selected: number;
 	#listTop = 0;
 	#previewTop = 0;
 	#query = "";
 	#filtering = false;
-	/** Wrapped preview rows, keyed by message id and wrap width. */
+	/** Burst ids whose members are listed individually. */
+	#exploded = new Set<string>();
+	/** Row ids whose full text is shown instead of the elided preview. */
+	#expanded = new Set<string>();
+	/** Wrapped preview rows, keyed by message id, wrap width and expansion. */
 	#cache = new Map<string, string[]>();
 	#width: number;
 
@@ -147,14 +409,14 @@ class TranscriptBrowser implements Component {
 		getHeight: () => number,
 	) {
 		this.#items = items;
-		this.#visible = items;
-		// Newest message first: that is what a user opening this usually wants.
-		this.#selected = items.length - 1;
 		this.#width = process.stdout.columns ?? 100;
 		this.#theme = theme;
 		this.#done = done;
 		this.#requestRender = requestRender;
 		this.#getHeight = getHeight;
+		this.#applyFilter(true);
+		// Newest message first: that is what a user opening this usually wants.
+		this.#selected = Math.max(0, this.#visible.length - 1);
 	}
 
 	invalidate(): void {
@@ -170,12 +432,69 @@ class TranscriptBrowser implements Component {
 			.toLowerCase()
 			.split(/\s+/)
 			.filter(token => token.length > 0);
-		this.#visible =
-			tokens.length === 0 ? this.#items : this.#items.filter(m => tokens.every(token => m.search.includes(token)));
+		// A search is an explicit ask, so it looks past the folded kinds; `t`/`k`
+		// only govern browsing.
+		const folded = tokens.length === 0;
+		const rows: PeekMessage[] = [];
+		for (const item of this.#items) {
+			if (folded) {
+				if (!showTools && item.role === "tool") continue;
+				if (!showThinking && item.role === "thinking") continue;
+			}
+			const members = item.members;
+			// The `name ×N` row stays above its members: it is the only handle that
+			// collapses them again.
+			if (members && this.#exploded.has(item.id)) rows.push(item, ...members);
+			else rows.push(item);
+		}
+		this.#visible = tokens.length === 0 ? rows : rows.filter(m => tokens.every(token => m.search.includes(token)));
 		if (resetSelection || this.#selected >= this.#visible.length) this.#selected = 0;
 		this.#selected = Math.max(0, Math.min(this.#selected, this.#visible.length - 1));
 		this.#previewTop = 0;
 		this.#listTop = 0;
+	}
+
+	/** Rows the list would hold with no folds and no filter. */
+	#total(): number {
+		let total = this.#items.length;
+		for (const item of this.#items) {
+			if (item.members && this.#exploded.has(item.id)) total += item.members.length;
+		}
+		return total;
+	}
+
+	/** Rows currently folded away by the `t` and `k` toggles. */
+	#hidden(): { tool: number; thinking: number } {
+		let tool = 0;
+		let thinking = 0;
+		for (const item of this.#items) {
+			if (item.role === "tool" && !showTools) tool += 1;
+			else if (item.role === "thinking" && !showThinking) thinking += 1;
+		}
+		return { tool, thinking };
+	}
+
+	/** `· 3t·2k` for a user row whose turn carried tool calls or thinking. */
+	#detailSuffix(message: PeekMessage): string {
+		const detail = message.detail;
+		if (!detail) return "";
+		const parts: string[] = [];
+		if (detail.tool > 0) parts.push(`${detail.tool}t`);
+		if (detail.thinking > 0) parts.push(`${detail.thinking}k`);
+		return parts.length > 0 ? ` · ${parts.join("·")}` : "";
+	}
+
+	/** `<role> [<tool> ×N] · <time>[ · 3 tool · 2 thinking][ · expanded]`. */
+	#paneTitle(message: PeekMessage): string {
+		let title = message.role;
+		if (message.members) title += ` ${message.tool} ×${message.members.length}`;
+		title += ` · ${message.time}`;
+		const detail = message.detail;
+		if (detail?.tool) title += ` · ${detail.tool} tool`;
+		if (detail?.thinking) title += ` · ${detail.thinking} thinking`;
+		if (this.#expanded.has(message.id)) title += " · expanded";
+		if (this.#exploded.has(message.id)) title += " · exploded";
+		return title;
 	}
 
 	#current(): PeekMessage | undefined {
@@ -197,12 +516,19 @@ class TranscriptBrowser implements Component {
 		const message = this.#current();
 		if (!message) return [];
 		const width = this.#previewWidth();
-		const key = `${message.id}:${width}`;
+		const expanded = this.#expanded.has(message.id);
+		const key = `${message.id}:${width}:${expanded ? "full" : "cut"}`;
 		const cached = this.#cache.get(key);
 		if (cached) return cached;
 		const lines = wrapTextWithAnsi(replaceTabs(message.text), width);
-		this.#cache.set(key, lines);
-		return lines;
+		// Trace rows are the ones that flood the pane; answers are the content, so
+		// they are never cut. Wrapped lines, because a trace is often one paragraph.
+		const cut = !expanded && (message.role === "tool" || message.role === "thinking");
+		const shown = cut && lines.length > MAX_PREVIEW_LINES
+			? [...lines.slice(0, MAX_PREVIEW_LINES), `… ${lines.length - MAX_PREVIEW_LINES} more lines`]
+			: lines;
+		this.#cache.set(key, shown);
+		return shown;
 	}
 
 	#listWidth(): number {
@@ -240,12 +566,18 @@ class TranscriptBrowser implements Component {
 		const wrapped = this.#wrapped();
 		this.#previewTop = Math.max(0, Math.min(this.#previewTop, Math.max(0, wrapped.length - bodyHeight)));
 
-		let header = `Transcript · ${this.#visible.length}/${this.#items.length}`;
+		let header = `Transcript · ${this.#visible.length}/${this.#total()}`;
+		// While searching, kinds stay folded out of the way only if the query asks for them.
+		if (this.#query.length === 0) {
+			const hidden = this.#hidden();
+			if (hidden.tool > 0) header += ` · ${hidden.tool} tool hidden (t)`;
+			if (hidden.thinking > 0) header += ` · ${hidden.thinking} thinking hidden (k)`;
+		}
 		if (this.#query.length > 0) header += ` · filter: "${this.#query}"`;
 		else if (this.#filtering) header += " · filter: (type to search)";
 
 		const current = this.#current();
-		const paneTitle = current ? `${current.role} · ${current.time}` : "No matches";
+		const paneTitle = current ? this.#paneTitle(current) : "No matches";
 		const paneHeader = `${this.#pad("Messages", listWidth)}|${truncateToWidth(paneTitle, previewWidth)}`;
 
 		const lines: string[] = [];
@@ -257,7 +589,11 @@ class TranscriptBrowser implements Component {
 			let left = "";
 			if (message) {
 				const marker = index === this.#selected ? "> " : "  ";
-				left = `${marker}${message.role.padEnd(9)} ${message.time} ${message.text.split("\n")[0]}`;
+				const prefix = `${marker}${message.role.padEnd(9)} ${message.time} `;
+				const suffix = this.#detailSuffix(message);
+				const room = listWidth - visibleWidth(prefix) - visibleWidth(suffix);
+				const label = message.text.split("\n")[0] ?? "";
+				left = `${prefix}${truncateToWidth(label, Math.max(0, room))}${suffix}`;
 			}
 			// Truncate before styling so the colour wraps exactly the drawn columns.
 			const cell = this.#pad(left, listWidth);
@@ -265,7 +601,12 @@ class TranscriptBrowser implements Component {
 			lines.push(`${styled}|${truncateToWidth(wrapped[this.#previewTop + row] ?? "", previewWidth)}`);
 		}
 		lines.push(
-			this.#pad(this.#filtering ? "Type to filter · Backspace · Esc clear" : "Up/Down move · PgUp/PgDn scroll · / filter · Esc close", width),
+			this.#pad(
+				this.#filtering
+					? "Type to filter · Backspace · Esc clear"
+					: "Up/Down · PgUp/PgDn · Enter expand · / filter · t tools · k thinking · Esc close",
+				width,
+			),
 		);
 
 		const frame = lines.map(line => truncateToWidth(replaceTabs(line), width));
@@ -348,6 +689,25 @@ class TranscriptBrowser implements Component {
 			this.#filtering = true;
 			this.#query = "";
 			this.#applyFilter(false);
+			this.#requestRender();
+			return;
+		}
+		if (data === "t" || data === "k") {
+			if (data === "t") showTools = !showTools;
+			else showThinking = !showThinking;
+			this.#applyFilter(false);
+			this.#requestRender();
+			return;
+		}
+		if (matchesKey(data, "enter")) {
+			const current = this.#current();
+			if (!current) return;
+			const burst = current.members;
+			const toggled = burst ? this.#exploded : this.#expanded;
+			if (toggled.has(current.id)) toggled.delete(current.id);
+			else toggled.add(current.id);
+			if (burst) this.#applyFilter(false);
+			this.#previewTop = 0;
 			this.#requestRender();
 			return;
 		}
