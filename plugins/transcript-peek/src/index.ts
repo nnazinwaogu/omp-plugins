@@ -46,29 +46,59 @@ type PeekRole = "user" | "assistant" | "custom" | "summary" | "thinking" | "tool
 
 type KeyName = "escape" | "enter" | "backspace" | "up" | "down" | "pageUp" | "pageDown" | "home" | "end";
 
-/**
- * Raw bytes for each key this view handles. The host hands a rows object one
- * key per `handleInput` call, so exact matching is enough; the variants are the
- * CSI and SS3 forms different terminals send for the same key.
- */
-const KEY_INPUT: Record<KeyName, readonly string[]> = {
-	escape: ["\x1b"],
-	enter: ["\r", "\n"],
-	backspace: ["\x7f", "\b"],
-	up: ["\x1b[A", "\x1bOA"],
-	down: ["\x1b[B", "\x1bOB"],
-	pageUp: ["\x1b[5~"],
-	pageDown: ["\x1b[6~"],
-	home: ["\x1b[H", "\x1b[1~", "\x1bOH", "\x1b[7~"],
-	end: ["\x1b[F", "\x1b[4~", "\x1bOF", "\x1b[8~"],
+/** Final bytes of `CSI`/`SS3` sequences that name a navigation key. */
+const FINAL_KEYS: Readonly<Record<string, KeyName>> = { A: "up", B: "down", H: "home", F: "end" };
+
+/** `CSI n ~` numbers. */
+const TILDE_KEYS: Readonly<Record<number, KeyName>> = {
+	1: "home",
+	4: "end",
+	5: "pageUp",
+	6: "pageDown",
+	7: "home",
+	8: "end",
 };
 
-/** Raw bytes resolved to a key name, so one lookup handles every terminal's spelling. */
-const KEY_BY_INPUT = new Map<string, KeyName>(
-	(Object.entries(KEY_INPUT) as [KeyName, readonly string[]][]).flatMap(([name, inputs]) =>
-		inputs.map((input): [string, KeyName] => [input, name]),
-	),
-);
+/**
+ * Codepoints behind `CSI <code>u` (the kitty keyboard protocol, which omp turns
+ * on where the terminal supports it) and the kitty keypad navigation keys.
+ */
+const CODEPOINT_KEYS: Readonly<Record<number, KeyName>> = {
+	8: "backspace",
+	13: "enter",
+	27: "escape",
+	127: "backspace",
+	57403: "pageDown",
+	57408: "pageUp",
+	57419: "up",
+	57420: "down",
+	57421: "pageUp",
+	57422: "pageDown",
+	57423: "home",
+	57424: "end",
+};
+
+/**
+ * Name the key in one `handleInput` payload.
+ *
+ * The host hands a rows object the raw bytes of exactly one key, but those bytes
+ * differ by terminal and protocol: legacy `CSI`/`SS3` sequences, `CSI n ~`, and
+ * the enhanced `CSI <codepoint> u` form all arrive here, with modifier
+ * parameters (`\x1b[1;2A`) that this view ignores.
+ */
+function keyName(data: string): KeyName | undefined {
+	if (data === "\x1b") return "escape";
+	if (data === "\r" || data === "\n") return "enter";
+	if (data === "\x7f" || data === "\b") return "backspace";
+	const match = /^\x1b(?:\[|O)([0-9;:]*)([A-Za-z~])$/.exec(data);
+	if (!match) return undefined;
+	const params = match[1] ?? "";
+	const final = match[2] ?? "";
+	const code = Number.parseInt(params.split(/[;:]/)[0] ?? "", 10);
+	if (final === "u") return CODEPOINT_KEYS[code];
+	if (final === "~") return TILDE_KEYS[code];
+	return FINAL_KEYS[final];
+}
 
 interface PeekMessage {
 	id: string;
@@ -660,7 +690,7 @@ class TranscriptBrowser implements ExtensionRows {
 	}
 
 	handleInput(data: string): void {
-		const key = KEY_BY_INPUT.get(data);
+		const key = keyName(data);
 		if (key === "escape") {
 			if (this.#filtering && this.#query.length > 0) {
 				this.#query = "";

@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Personal omp plugins",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "pluginRoot": "plugins"
   },
   "plugins": [
@@ -14,7 +14,7 @@
       "name": "transcript-peek",
       "source": "./transcript-peek",
       "description": "Read-only transcript browser",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "category": "productivity"
     }
   ]
