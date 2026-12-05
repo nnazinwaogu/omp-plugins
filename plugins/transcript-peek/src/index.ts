@@ -17,9 +17,13 @@
  * collapse into `name ×N`, and the preview shows `MAX_PREVIEW_LINES` lines until
  * `Enter` expands the selected row.
  */
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { Component, Theme } from "@oh-my-pi/pi-tui";
-import { matchesKey, replaceTabs, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ExtensionRows,
+	ExtensionTheme,
+} from "@oh-my-pi/pi-coding-agent";
+import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 
 /** Characters kept from one row before it is abbreviated. */
 const MAX_ROW_CHARS = 40_000;
@@ -39,6 +43,32 @@ let showTools = false;
 let showThinking = false;
 
 type PeekRole = "user" | "assistant" | "custom" | "summary" | "thinking" | "tool";
+
+type KeyName = "escape" | "enter" | "backspace" | "up" | "down" | "pageUp" | "pageDown" | "home" | "end";
+
+/**
+ * Raw bytes for each key this view handles. The host hands a rows object one
+ * key per `handleInput` call, so exact matching is enough; the variants are the
+ * CSI and SS3 forms different terminals send for the same key.
+ */
+const KEY_INPUT: Record<KeyName, readonly string[]> = {
+	escape: ["\x1b"],
+	enter: ["\r", "\n"],
+	backspace: ["\x7f", "\b"],
+	up: ["\x1b[A", "\x1bOA"],
+	down: ["\x1b[B", "\x1bOB"],
+	pageUp: ["\x1b[5~"],
+	pageDown: ["\x1b[6~"],
+	home: ["\x1b[H", "\x1b[1~", "\x1bOH", "\x1b[7~"],
+	end: ["\x1b[F", "\x1b[4~", "\x1bOF", "\x1b[8~"],
+};
+
+/** Raw bytes resolved to a key name, so one lookup handles every terminal's spelling. */
+const KEY_BY_INPUT = new Map<string, KeyName>(
+	(Object.entries(KEY_INPUT) as [KeyName, readonly string[]][]).flatMap(([name, inputs]) =>
+		inputs.map((input): [string, KeyName] => [input, name]),
+	),
+);
 
 interface PeekMessage {
 	id: string;
@@ -380,7 +410,7 @@ function collectMessages(entries: readonly BranchEntry[]): PeekMessage[] {
 }
 
 /** Two-pane read-only viewer: message list on the left, full text on the right. */
-class TranscriptBrowser implements Component {
+class TranscriptBrowser implements ExtensionRows {
 	#items: PeekMessage[];
 	#visible: PeekMessage[] = [];
 	#selected: number;
@@ -396,20 +426,21 @@ class TranscriptBrowser implements Component {
 	#cache = new Map<string, string[]>();
 	#width: number;
 
-	readonly #theme: Theme;
+	readonly #theme: ExtensionTheme;
 	readonly #done: (value: undefined) => void;
 	readonly #requestRender: () => void;
 	readonly #getHeight: () => number;
 
 	constructor(
 		items: PeekMessage[],
-		theme: Theme,
+		theme: ExtensionTheme,
 		done: (value: undefined) => void,
 		requestRender: () => void,
 		getHeight: () => number,
 	) {
 		this.#items = items;
-		this.#width = process.stdout.columns ?? 100;
+		// Replaced by the first `render(width)`; nothing reads it before that.
+		this.#width = 100;
 		this.#theme = theme;
 		this.#done = done;
 		this.#requestRender = requestRender;
@@ -417,10 +448,6 @@ class TranscriptBrowser implements Component {
 		this.#applyFilter(true);
 		// Newest message first: that is what a user opening this usually wants.
 		this.#selected = Math.max(0, this.#visible.length - 1);
-	}
-
-	invalidate(): void {
-		this.#cache.clear();
 	}
 
 	dispose(): void {
@@ -538,7 +565,7 @@ class TranscriptBrowser implements Component {
 		const key = `${message.id}:${width}:${expanded ? "full" : "cut"}`;
 		const cached = this.#cache.get(key);
 		if (cached) return cached;
-		const lines = wrapTextWithAnsi(replaceTabs(message.text), width);
+		const lines = wrap(replaceTabs(message.text), width);
 		// Trace rows are the ones that flood the pane; answers are the content, so
 		// they are never cut. Wrapped lines, because a trace is often one paragraph.
 		const cut = !expanded && (message.role === "tool" || message.role === "thinking");
@@ -566,7 +593,7 @@ class TranscriptBrowser implements Component {
 
 	/** Pad a plain row to `width` columns, so the pane separator stays aligned. */
 	#pad(row: string, width: number): string {
-		const clipped = truncateToWidth(row, width);
+		const clipped = truncate(row, width);
 		return clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)));
 	}
 
@@ -596,7 +623,7 @@ class TranscriptBrowser implements Component {
 
 		const current = this.#current();
 		const paneTitle = current ? this.#paneTitle(current) : "No matches";
-		const paneHeader = `${this.#pad("Messages", listWidth)}|${truncateToWidth(paneTitle, previewWidth)}`;
+		const paneHeader = `${this.#pad("Messages", listWidth)}|${truncate(paneTitle, previewWidth)}`;
 
 		const lines: string[] = [];
 		lines.push(this.#pad(header, width));
@@ -611,12 +638,12 @@ class TranscriptBrowser implements Component {
 				const suffix = this.#detailSuffix(message);
 				const room = listWidth - visibleWidth(prefix) - visibleWidth(suffix);
 				const label = message.text.split("\n")[0] ?? "";
-				left = `${prefix}${truncateToWidth(label, Math.max(0, room))}${suffix}`;
+				left = `${prefix}${truncate(label, Math.max(0, room))}${suffix}`;
 			}
 			// Truncate before styling so the colour wraps exactly the drawn columns.
 			const cell = this.#pad(left, listWidth);
 			const styled = index === this.#selected ? theme.bold(theme.fg("accent", cell)) : cell;
-			lines.push(`${styled}|${truncateToWidth(wrapped[this.#previewTop + row] ?? "", previewWidth)}`);
+			lines.push(`${styled}|${truncate(wrapped[this.#previewTop + row] ?? "", previewWidth)}`);
 		}
 		lines.push(
 			this.#pad(
@@ -627,13 +654,14 @@ class TranscriptBrowser implements Component {
 			),
 		);
 
-		const frame = lines.map(line => truncateToWidth(replaceTabs(line), width));
+		const frame = lines.map(line => truncate(replaceTabs(line), width));
 		// Only bites on a terminal shorter than the three chrome rows.
 		return frame.length > height ? frame.slice(0, height) : frame;
 	}
 
 	handleInput(data: string): void {
-		if (matchesKey(data, "escape")) {
+		const key = KEY_BY_INPUT.get(data);
+		if (key === "escape") {
 			if (this.#filtering && this.#query.length > 0) {
 				this.#query = "";
 				this.#filtering = false;
@@ -651,13 +679,13 @@ class TranscriptBrowser implements Component {
 		}
 
 		if (this.#filtering) {
-			if (matchesKey(data, "backspace")) {
+			if (key === "backspace") {
 				this.#query = this.#query.slice(0, -1);
 				this.#applyFilter(true);
 				this.#requestRender();
 				return;
 			}
-			if (matchesKey(data, "enter")) {
+			if (key === "enter") {
 				this.#filtering = false;
 				this.#requestRender();
 				return;
@@ -671,38 +699,47 @@ class TranscriptBrowser implements Component {
 			return;
 		}
 
-		if (matchesKey(data, "up")) {
-			this.#move(-1);
-			this.#requestRender();
-			return;
+		switch (key) {
+			case "up":
+				this.#move(-1);
+				this.#requestRender();
+				return;
+			case "down":
+				this.#move(1);
+				this.#requestRender();
+				return;
+			case "pageUp":
+				this.#scroll(-this.#bodyHeight());
+				this.#requestRender();
+				return;
+			case "pageDown":
+				this.#scroll(this.#bodyHeight());
+				this.#requestRender();
+				return;
+			case "home":
+				this.#selected = 0;
+				this.#previewTop = 0;
+				this.#requestRender();
+				return;
+			case "end":
+				this.#selected = Math.max(0, this.#visible.length - 1);
+				this.#previewTop = 0;
+				this.#requestRender();
+				return;
+			case "enter": {
+				const current = this.#current();
+				if (!current) return;
+				const burst = current.members;
+				const toggled = burst ? this.#exploded : this.#expanded;
+				if (toggled.has(current.id)) toggled.delete(current.id);
+				else toggled.add(current.id);
+				if (burst) this.#applyFilter(false);
+				this.#previewTop = 0;
+				this.#requestRender();
+				return;
+			}
 		}
-		if (matchesKey(data, "down")) {
-			this.#move(1);
-			this.#requestRender();
-			return;
-		}
-		if (matchesKey(data, "pageUp")) {
-			this.#scroll(-this.#bodyHeight());
-			this.#requestRender();
-			return;
-		}
-		if (matchesKey(data, "pageDown")) {
-			this.#scroll(this.#bodyHeight());
-			this.#requestRender();
-			return;
-		}
-		if (matchesKey(data, "home")) {
-			this.#selected = 0;
-			this.#previewTop = 0;
-			this.#requestRender();
-			return;
-		}
-		if (matchesKey(data, "end")) {
-			this.#selected = Math.max(0, this.#visible.length - 1);
-			this.#previewTop = 0;
-			this.#requestRender();
-			return;
-		}
+
 		if (data === "[" || data === "]") {
 			this.#jump(data === "[" ? -1 : 1);
 			this.#requestRender();
@@ -719,18 +756,6 @@ class TranscriptBrowser implements Component {
 			if (data === "t") showTools = !showTools;
 			else showThinking = !showThinking;
 			this.#applyFilter(false);
-			this.#requestRender();
-			return;
-		}
-		if (matchesKey(data, "enter")) {
-			const current = this.#current();
-			if (!current) return;
-			const burst = current.members;
-			const toggled = burst ? this.#exploded : this.#expanded;
-			if (toggled.has(current.id)) toggled.delete(current.id);
-			else toggled.add(current.id);
-			if (burst) this.#applyFilter(false);
-			this.#previewTop = 0;
 			this.#requestRender();
 			return;
 		}
@@ -751,19 +776,12 @@ async function openPeek(ctx: ExtensionContext): Promise<void> {
 		return;
 	}
 	await ctx.ui.custom<undefined>(
-		(tui, theme, _keybindings, done) =>
-			new TranscriptBrowser(items, theme, done, () => tui.requestRender(), () => tui.terminal.rows),
+		(ui, theme, _keybindings, done) =>
+			new TranscriptBrowser(items, theme, done, () => ui.requestRender(), () => ui.size().rows),
 		{
 			overlay: true,
-			overlayOptions: {
-				anchor: "bottom-center",
-				width: "100%",
-				maxHeight: "100%",
-				margin: 0,
-				fullscreen: true,
-				// A read-only viewer: keep native terminal drag-selection usable.
-				mouseTracking: false,
-			},
+			// A read-only viewer: keep native terminal drag-selection usable.
+			mouse: "off",
 		},
 	);
 }

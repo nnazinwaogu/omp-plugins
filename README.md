@@ -13,6 +13,8 @@ The same two steps from inside a session: `/marketplace add nnazinwaogu/omp-plug
 
 `transcript-peek` ships an extension module (`package.json` → `omp.extensions`), so restart the session after installing; a running session will not pick it up.
 
+It is built against the omp 19 extension API (`@oh-my-pi/pi-tui` subpath imports, `ExtensionRows`, `ui.size()`). omp 19.4 or newer is required; on omp 18 the module fails to load and the session reports a missing export.
+
 ## `/peek`
 
 `/peek` opens a two-pane overlay on the current branch: the row list on the left, the selected row's full text on the right. It is strictly read-only. The overlay reads `sessionManager.getBranch()` and touches nothing else on the context, so opening, navigating, filtering and closing it leaves the session file, the leaf and the editor exactly as they were.
