@@ -61,7 +61,9 @@ const TILDE_KEYS: Readonly<Record<number, KeyName>> = {
 
 /**
  * Codepoints behind `CSI <code>u` (the kitty keyboard protocol, which omp turns
- * on where the terminal supports it) and the kitty keypad navigation keys.
+ * on where the terminal supports it) and the kitty keypad navigation keys. omp
+ * drops the functional key block (57344-57357) before rows see it, so none of
+ * it belongs here.
  */
 const CODEPOINT_KEYS: Readonly<Record<number, KeyName>> = {
 	8: "backspace",
@@ -98,6 +100,19 @@ function keyName(data: string): KeyName | undefined {
 	if (final === "u") return CODEPOINT_KEYS[code];
 	if (final === "~") return TILDE_KEYS[code];
 	return FINAL_KEYS[final];
+}
+
+/**
+ * Paging aliases a terminal reports like any other chord: `Ctrl+U`/`Ctrl+D` as
+ * their control bytes, or as `CSI 117;5u` / `CSI 100;5u` under the kitty
+ * keyboard protocol.
+ */
+function pagerKey(data: string): "up" | "down" | undefined {
+	if (data === "\x15") return "up";
+	if (data === "\x04") return "down";
+	const match = /^\x1b\[(117|100);5(?::[13])?u$/.exec(data);
+	if (!match) return undefined;
+	return match[1] === "117" ? "up" : "down";
 }
 
 interface PeekMessage {
@@ -587,6 +602,24 @@ class TranscriptBrowser implements ExtensionRows {
 		this.#previewTop = Math.max(0, Math.min(max, this.#previewTop + delta));
 	}
 
+	/**
+	 * Page the selected row: scroll its preview when that has lines below the
+	 * fold, otherwise move the list by a page. A short message would otherwise
+	 * swallow the key, which reads as broken paging.
+	 *
+	 * @param delta `-1` up, `1` down.
+	 */
+	#page(delta: -1 | 1): void {
+		const step = Math.max(1, this.#bodyHeight());
+		if (this.#wrapped().length > step) {
+			this.#scroll(delta * step);
+			return;
+		}
+		if (this.#visible.length === 0) return;
+		this.#selected = Math.max(0, Math.min(this.#visible.length - 1, this.#selected + delta * step));
+		this.#previewTop = 0;
+	}
+
 	#wrapped(): string[] {
 		const message = this.#current();
 		if (!message) return [];
@@ -729,6 +762,13 @@ class TranscriptBrowser implements ExtensionRows {
 			return;
 		}
 
+		const pager = pagerKey(data);
+		if (pager) {
+			this.#page(pager === "down" ? 1 : -1);
+			this.#requestRender();
+			return;
+		}
+
 		switch (key) {
 			case "up":
 				this.#move(-1);
@@ -739,11 +779,11 @@ class TranscriptBrowser implements ExtensionRows {
 				this.#requestRender();
 				return;
 			case "pageUp":
-				this.#scroll(-this.#bodyHeight());
+				this.#page(-1);
 				this.#requestRender();
 				return;
 			case "pageDown":
-				this.#scroll(this.#bodyHeight());
+				this.#page(1);
 				this.#requestRender();
 				return;
 			case "home":

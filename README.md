@@ -48,7 +48,8 @@ A long agentic branch is thousands of rows, so both trace kinds start folded:
 | Key | Effect |
 | --- | --- |
 | `Up` / `Down` | Move one row, wrapping at the ends |
-| `PgUp` / `PgDn` | Scroll the preview pane |
+| `PgUp` / `PgDn` | Scroll the preview pane by a page; when the selected message fits, move the list instead |
+| `Ctrl+U` / `Ctrl+D` | Same paging, for terminals whose `PgUp`/`PgDn` omp does not decode |
 | `Home` / `End` | First / last row |
 | `[` / `]` | Jump to the previous / next `user` or `assistant` row, skipping trace rows; stops at the ends instead of wrapping |
 | `Enter` | Explode a `×N` burst, or expand and collapse a trace row's preview |
