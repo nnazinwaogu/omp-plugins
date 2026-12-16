@@ -55,6 +55,7 @@ A long agentic branch is thousands of rows, so both trace kinds start folded:
 | `Home` / `End` | First / last row |
 | `[` / `]` | Jump to the previous / next `user` or `assistant` row, skipping trace rows; stops at the ends instead of wrapping |
 | `Enter` | Explode a `×N` burst, or expand and collapse a trace row's preview |
+| `c` | Copy the selected row's full stored text to the clipboard, even when the preview is elided; a burst copies its header and all its members. The hint row confirms the copied size until the next key |
 | `/` | Filter. Every whitespace-separated token must appear in `role time text`; a query looks past the folded kinds, so `/thing` finds a thinking trace even while `k` is off |
 | `Backspace` | Delete a filter character |
 | `Esc` | Clear the filter, then close the overlay |

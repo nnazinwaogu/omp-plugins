@@ -17,6 +17,7 @@
  * collapse into `name ×N`, and the preview shows `MAX_PREVIEW_LINES` lines until
  * `Enter` expands the selected row.
  */
+import { copyToClipboard } from "@oh-my-pi/pi-coding-agent";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -24,6 +25,18 @@ import type {
 	ExtensionTheme,
 } from "@oh-my-pi/pi-coding-agent";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+
+/**
+ * omp resolves an extension's `@oh-my-pi/pi-coding-agent` import to its
+ * compatibility shim, which re-exports `copyToClipboard`; the canonical type
+ * surface omits it, so declare the export the runtime import uses.
+ */
+declare module "@oh-my-pi/pi-coding-agent" {
+	export function copyToClipboard(
+		text: string,
+		options?: { terminalOnly?: boolean; passthrough?: boolean; html?: string; richText?: string },
+	): Promise<void>;
+}
 
 /** Characters kept from one row before it is abbreviated. */
 const MAX_ROW_CHARS = 40_000;
@@ -479,6 +492,10 @@ class TranscriptBrowser implements ExtensionRows {
 	#expanded = new Set<string>();
 	/** Wrapped preview rows, keyed by message id, wrap width and expansion. */
 	#cache = new Map<string, string[]>();
+	/** Copy feedback shown in the hint row until the next key. */
+	#notice: { text: string; error: boolean } | undefined;
+	/** Set when the host drops the view, so a late clipboard promise stops repainting. */
+	#disposed = false;
 	#width: number;
 
 	readonly #theme: ExtensionTheme;
@@ -506,6 +523,7 @@ class TranscriptBrowser implements ExtensionRows {
 	}
 
 	dispose(): void {
+		this.#disposed = true;
 		this.#cache.clear();
 	}
 
@@ -745,10 +763,12 @@ class TranscriptBrowser implements ExtensionRows {
 						)
 					: theme.style("dim", "all rows shown");
 
-		const hint = theme.style(
-			"dim",
-			"↑↓ move · PgUp/PgDn page · [ ] jump · Enter expand · / filter · t/k kinds · Esc close",
-		);
+		const hint = this.#notice
+			? theme.style(this.#notice.error ? "error" : "success", this.#notice.text)
+			: theme.style(
+					"dim",
+					"↑↓ move · PgUp/PgDn page · [ ] jump · Enter expand · c copy · / filter · t/k kinds · Esc close",
+				);
 
 		const vertical = theme.style("border", this.#theme.symbols.box.vertical);
 		const overflow = wrapped.length > bodyHeight;
@@ -800,7 +820,29 @@ class TranscriptBrowser implements ExtensionRows {
 		return lines.length > height ? lines.slice(0, height) : lines;
 	}
 
+	/**
+	 * Copy the selected row's full stored text to the clipboard. Raw `text` is
+	 * used instead of the preview, so elision and folding never shorten it.
+	 */
+	async #copySelected(): Promise<void> {
+		const message = this.#current();
+		if (!message) return;
+		let notice: { text: string; error: boolean };
+		try {
+			await copyToClipboard(message.text);
+			notice = { text: `Copied ${message.text.length} chars`, error: false };
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			notice = { text: `Copy failed: ${reason}`, error: true };
+		}
+		if (this.#disposed) return;
+		this.#notice = notice;
+		this.#requestRender();
+	}
+
 	handleInput(data: string): void {
+		const hadNotice = this.#notice !== undefined;
+		if (hadNotice) this.#notice = undefined;
 		const key = keyName(data);
 		if (key === "escape") {
 			if (this.#filtering && this.#query.length > 0) {
@@ -836,7 +878,9 @@ class TranscriptBrowser implements ExtensionRows {
 				this.#query += data;
 				this.#applyFilter(true);
 				this.#requestRender();
+				return;
 			}
+			if (hadNotice) this.#requestRender();
 			return;
 		}
 
@@ -888,6 +932,10 @@ class TranscriptBrowser implements ExtensionRows {
 			}
 		}
 
+		if (data === "c") {
+			void this.#copySelected();
+			return;
+		}
 		if (data === "[" || data === "]") {
 			this.#jump(data === "[" ? -1 : 1);
 			this.#requestRender();
@@ -907,7 +955,11 @@ class TranscriptBrowser implements ExtensionRows {
 			this.#requestRender();
 			return;
 		}
-		if (data === "q") this.#done(undefined);
+		if (data === "q") {
+			this.#done(undefined);
+			return;
+		}
+		if (hadNotice) this.#requestRender();
 	}
 }
 
