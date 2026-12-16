@@ -2,6 +2,12 @@
 
 All notable changes to `transcript-peek`. Entries are grouped per package version; the date and short hash in a heading identify the commit that set that version.
 
+## 0.4.0 - 2026-12-16 ([87108d0](https://github.com/nnazinwaogu/omp-plugins/commit/87108d00b4503e3954310b4e0b18310d2fe4389d))
+
+### Added
+
+- `c` copies the selected row's full stored text to the clipboard through omp's clipboard service (terminal OSC 52 plus the native clipboard), bypassing preview elision; a folded `×N` burst copies its header and every member. The hint row confirms `Copied <count> chars` until the next key.
+
 ## 0.3.0 - 2026-12-16 ([2a43fea](https://github.com/nnazinwaogu/omp-plugins/commit/2a43fea161d64dac35c1380a65d3ec74d4363421))
 
 ### Added
