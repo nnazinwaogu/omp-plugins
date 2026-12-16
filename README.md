@@ -2,6 +2,8 @@
 
 A personal [omp](https://omp.sh) plugin marketplace. It holds one plugin so far: `transcript-peek`, which adds a read-only `/peek` browser for the session transcript.
 
+Release history is in [`plugins/transcript-peek/CHANGELOG.md`](plugins/transcript-peek/CHANGELOG.md).
+
 ## Install
 
 ```sh
@@ -81,5 +83,6 @@ To publish: commit and push. Consumers pick the change up with `omp plugin marke
 ```
 .omp-plugin/marketplace.json          marketplace catalog: name, owner, pluginRoot, plugin entries
 plugins/transcript-peek/package.json  plugin manifest, omp.extensions -> ./src/index.ts
+plugins/transcript-peek/CHANGELOG.md version history for the plugin
 plugins/transcript-peek/src/index.ts  /peek: row model, folding, viewport
 ```
