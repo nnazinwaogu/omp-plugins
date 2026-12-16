@@ -17,7 +17,7 @@ It is built against the omp 19 extension API (`@oh-my-pi/pi-tui` subpath imports
 
 ## `/peek`
 
-`/peek` opens a two-pane overlay on the current branch: the row list on the left, the selected row's full text on the right. It is strictly read-only. The overlay reads `sessionManager.getBranch()` and touches nothing else on the context, so opening, navigating, filtering and closing it leaves the session file, the leaf and the editor exactly as they were.
+`/peek` opens a full-screen sheet in the style of `/tree` on the current branch: the row list on the left, the selected row's full text on the right, all inside a themed frame; `Esc` returns to the transcript. It is strictly read-only. The overlay reads `sessionManager.getBranch()` and touches nothing else on the context, so opening, navigating, filtering and closing it leaves the session file, the leaf and the editor exactly as they were.
 
 ### Rows
 

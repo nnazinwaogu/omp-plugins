@@ -28,8 +28,8 @@ import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text
 /** Characters kept from one row before it is abbreviated. */
 const MAX_ROW_CHARS = 40_000;
 const COMMAND_NAME = "peek";
-/** Rows the frame spends outside the body: header, pane header, footer. */
-const CHROME_ROWS = 3;
+/** Frame rows outside the body: top border, subtitle, rule, rule, hint, bottom border. */
+const CHROME_ROWS = 6;
 /** Narrowest preview pane worth drawing; the list yields width to keep it. */
 const MIN_PREVIEW_WIDTH = 10;
 /** Preview lines shown for one row before `Enter` expands it. */
@@ -43,6 +43,16 @@ let showTools = false;
 let showThinking = false;
 
 type PeekRole = "user" | "assistant" | "custom" | "summary" | "thinking" | "tool";
+
+/** Role colours, as the transcript cards use them. */
+const ROLE_STYLE: Readonly<Record<PeekRole, string>> = {
+	user: "accent strong",
+	assistant: "strong",
+	tool: "muted",
+	thinking: "dim",
+	custom: "accent",
+	summary: "muted",
+};
 
 type KeyName = "escape" | "enter" | "backspace" | "up" | "down" | "pageUp" | "pageDown" | "home" | "end";
 
@@ -640,13 +650,14 @@ class TranscriptBrowser implements ExtensionRows {
 	}
 
 	#listWidth(): number {
-		const preferred = Math.min(48, Math.max(18, Math.floor(this.#width * 0.36)));
+		const inner = Math.max(0, this.#width - 3);
+		const preferred = Math.min(48, Math.max(18, Math.floor(inner * 0.36)));
 		// Give width to the preview on terminals too narrow for both panes.
-		return Math.min(preferred, Math.max(8, this.#width - MIN_PREVIEW_WIDTH - 1));
+		return Math.min(preferred, Math.max(0, inner - MIN_PREVIEW_WIDTH));
 	}
 
 	#previewWidth(): number {
-		return Math.max(MIN_PREVIEW_WIDTH, this.#width - this.#listWidth() - 1);
+		return Math.max(0, this.#width - 3 - this.#listWidth());
 	}
 
 	#bodyHeight(): number {
@@ -654,10 +665,48 @@ class TranscriptBrowser implements ExtensionRows {
 		return Math.max(0, this.#getHeight() - CHROME_ROWS);
 	}
 
-	/** Pad a plain row to `width` columns, so the pane separator stays aligned. */
+	/** Pad a plain row to `width` columns, so the frame edges line up. */
 	#pad(row: string, width: number): string {
 		const clipped = truncate(row, width);
 		return clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)));
+	}
+
+	/** `╭─ title ── right ─╮`: the title bold accent, the right side muted. */
+	#frameTop(width: number, title: string, right: string): string {
+		const box = this.#theme.symbols.box;
+		const border = (text: string): string => this.#theme.style("border", text);
+		if (width <= 1) return border(box.topLeft.repeat(Math.max(0, width)));
+		const room = width - 2;
+		const left = truncate(` ${title} `, Math.max(0, room - 2), "…");
+		const rightText = right.length > 0 ? truncate(` ${right} `, Math.max(0, room - visibleWidth(left) - 2), "…") : "";
+		const fill = Math.max(0, room - 2 - visibleWidth(left) - visibleWidth(rightText));
+		return (
+			border(box.topLeft + box.horizontal) +
+			this.#theme.style("strong accent", left) +
+			border(box.horizontal.repeat(fill)) +
+			(rightText.length > 0 ? this.#theme.style("muted", rightText) : "") +
+			border(box.horizontal + box.topRight)
+		);
+	}
+
+	/** `├─────┤` between chrome and body, and above the hint row. */
+	#frameRule(width: number): string {
+		const box = this.#theme.symbols.box;
+		if (width <= 1) return this.#theme.style("border", box.horizontal.repeat(Math.max(0, width)));
+		return this.#theme.style("border", box.teeRight + box.horizontal.repeat(Math.max(0, width - 2)) + box.teeLeft);
+	}
+
+	/** `╰─────╯`. */
+	#frameBottom(width: number): string {
+		const box = this.#theme.symbols.box;
+		if (width <= 1) return this.#theme.style("border", box.bottomLeft.repeat(Math.max(0, width)));
+		return this.#theme.style("border", box.bottomLeft + box.horizontal.repeat(Math.max(0, width - 2)) + box.bottomRight);
+	}
+
+	/** `│ content │`, content padded to the inner width. */
+	#line(content: string, width: number): string {
+		const vertical = this.#theme.style("border", this.#theme.symbols.box.vertical);
+		return vertical + this.#pad(content, Math.max(0, width - 2)) + vertical;
 	}
 
 	render(width: number): readonly string[] {
@@ -674,52 +723,81 @@ class TranscriptBrowser implements ExtensionRows {
 		const wrapped = this.#wrapped();
 		this.#previewTop = Math.max(0, Math.min(this.#previewTop, Math.max(0, wrapped.length - bodyHeight)));
 
-		let header = `Transcript · ${this.#visible.length}/${this.#total()}`;
-		// While searching, kinds stay folded out of the way only if the query asks for them.
-		if (this.#query.length === 0) {
-			const hidden = this.#hidden();
-			if (hidden.tool > 0) header += ` · ${hidden.tool} tool hidden (t)`;
-			if (hidden.thinking > 0) header += ` · ${hidden.thinking} thinking hidden (k)`;
-		}
-		if (this.#query.length > 0) header += ` · filter: "${this.#query}"`;
-		else if (this.#filtering) header += " · filter: (type to search)";
-
 		const current = this.#current();
-		const paneTitle = current ? this.#paneTitle(current) : "No matches";
-		const paneHeader = `${this.#pad("Messages", listWidth)}|${truncate(paneTitle, previewWidth)}`;
+		const title = `Transcript · ${this.#visible.length}/${this.#total()}`;
+		const right = current ? this.#paneTitle(current) : "No matches";
+		const cursor = this.#theme.symbols.symbol("nav.cursor") || ">";
 
-		const lines: string[] = [];
-		lines.push(this.#pad(header, width));
-		lines.push(this.#pad(paneHeader, width));
+		const hidden = this.#hidden();
+		const caret = this.#filtering ? theme.style("inverse", " ") : "";
+		const subtitle =
+			this.#filtering || this.#query.length > 0
+				? theme.style("muted", "Search: ") + this.#query + caret
+				: hidden.tool > 0 || hidden.thinking > 0
+					? theme.style(
+							"muted",
+							[
+								hidden.tool > 0 ? `${hidden.tool} tool hidden (t)` : "",
+								hidden.thinking > 0 ? `${hidden.thinking} thinking hidden (k)` : "",
+							]
+								.filter(part => part.length > 0)
+								.join(" · "),
+						)
+					: theme.style("dim", "all rows shown");
+
+		const hint = theme.style(
+			"dim",
+			"↑↓ move · PgUp/PgDn page · [ ] jump · Enter expand · / filter · t/k kinds · Esc close",
+		);
+
+		const vertical = theme.style("border", this.#theme.symbols.box.vertical);
+		const overflow = wrapped.length > bodyHeight;
+		const textWidth = Math.max(0, previewWidth - (overflow ? 1 : 0));
+		const thumb = overflow ? Math.max(1, Math.round((bodyHeight * bodyHeight) / wrapped.length)) : 0;
+		const start = overflow
+			? Math.min(bodyHeight - thumb, Math.floor((this.#previewTop * bodyHeight) / wrapped.length))
+			: 0;
+
+		const bodyRows: string[] = [];
 		for (let row = 0; row < bodyHeight; row++) {
 			const index = this.#listTop + row;
 			const message = this.#visible[index];
-			let left = "";
+			let left = " ".repeat(listWidth);
 			if (message) {
-				const marker = index === this.#selected ? "> " : "  ";
-				const prefix = `${marker}${message.role.padEnd(9)} ${message.time} `;
+				const role = message.role.padEnd(9);
 				const suffix = this.#detailSuffix(message);
-				const room = listWidth - visibleWidth(prefix) - visibleWidth(suffix);
-				const label = message.text.split("\n")[0] ?? "";
-				left = `${prefix}${truncate(label, Math.max(0, room))}${suffix}`;
+				const room = Math.max(0, listWidth - 21 - visibleWidth(suffix));
+				const label = truncate(replaceTabs(message.text.split("\n")[0] ?? ""), room);
+				if (index === this.#selected) {
+					const cell = this.#pad(`${cursor} ${role} ${message.time} ${label}${suffix}`, listWidth);
+					left = theme.style("accent strong", cell);
+				} else {
+					const styled =
+						`${"  "}${theme.style(ROLE_STYLE[message.role], role)} ` +
+						`${theme.style("dim", message.time)} ${label}${theme.style("dim", suffix)}`;
+					left = this.#pad(styled, listWidth);
+				}
 			}
-			// Truncate before styling so the colour wraps exactly the drawn columns.
-			const cell = this.#pad(left, listWidth);
-			const styled = index === this.#selected ? theme.bold(theme.fg("accent", cell)) : cell;
-			lines.push(`${styled}|${truncate(wrapped[this.#previewTop + row] ?? "", previewWidth)}`);
+			const preview = this.#pad(truncate(wrapped[this.#previewTop + row] ?? "", textWidth), textWidth);
+			const bar = overflow
+				? row >= start && row < start + thumb
+					? theme.style("accent", "█")
+					: theme.style("muted", "│")
+				: "";
+			bodyRows.push(vertical + left + vertical + preview + bar + vertical);
 		}
-		lines.push(
-			this.#pad(
-				this.#filtering
-					? "Type to filter · Backspace · Esc clear"
-					: "Up/Down · PgUp/PgDn · [ ] jump · Enter expand · / filter · t/k kinds · Esc close",
-				width,
-			),
-		);
 
-		const frame = lines.map(line => truncate(replaceTabs(line), width));
-		// Only bites on a terminal shorter than the three chrome rows.
-		return frame.length > height ? frame.slice(0, height) : frame;
+		const lines = [
+			this.#frameTop(width, title, right),
+			this.#line(subtitle, width),
+			this.#frameRule(width),
+			...bodyRows,
+			this.#frameRule(width),
+			this.#line(hint, width),
+			this.#frameBottom(width),
+		];
+		// Only bites on a terminal shorter than the six chrome rows.
+		return lines.length > height ? lines.slice(0, height) : lines;
 	}
 
 	handleInput(data: string): void {
@@ -850,7 +928,8 @@ async function openPeek(ctx: ExtensionContext): Promise<void> {
 			new TranscriptBrowser(items, theme, done, () => ui.requestRender(), () => ui.size().rows),
 		{
 			overlay: true,
-			// A read-only viewer: keep native terminal drag-selection usable.
+			// /tree opens on the alternate screen; Esc returns to the transcript.
+			fullscreen: true,
 			mouse: "off",
 		},
 	);
