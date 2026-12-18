@@ -67,6 +67,28 @@ const ROLE_STYLE: Readonly<Record<PeekRole, string>> = {
 	summary: "muted",
 };
 
+/**
+ * Key-hint rows, longest first. The widest one that fits the frame's inner row
+ * is drawn; even the compact row keeps `Esc close` and `c copy`.
+ */
+const HINT_ROWS = [
+	"↑↓ move · PgUp/PgDn page · [ ] jump · Enter expand · c copy · / filter · t/k kinds · Esc close",
+	"↑↓ PgUp/PgDn · [ ] jump · Enter · c copy · / filter · t/k · Esc close",
+	"↑↓ PgUp/PgDn · [ ] jump · c copy · / filter · Esc close",
+] as const;
+
+/**
+ * Pick the key-hint row that fits an inner width.
+ *
+ * @param inner Columns inside the frame's vertical borders.
+ */
+function hintFor(inner: number): string {
+	for (const row of HINT_ROWS) {
+		if (visibleWidth(row) <= inner) return row;
+	}
+	return HINT_ROWS[HINT_ROWS.length - 1] ?? "";
+}
+
 type KeyName = "escape" | "enter" | "backspace" | "up" | "down" | "pageUp" | "pageDown" | "home" | "end";
 
 /** Final bytes of `CSI`/`SS3` sequences that name a navigation key. */
@@ -765,10 +787,7 @@ class TranscriptBrowser implements ExtensionRows {
 
 		const hint = this.#notice
 			? theme.style(this.#notice.error ? "error" : "success", this.#notice.text)
-			: theme.style(
-					"dim",
-					"↑↓ move · PgUp/PgDn page · [ ] jump · Enter expand · c copy · / filter · t/k kinds · Esc close",
-				);
+			: theme.style("dim", hintFor(Math.max(0, width - 2)));
 
 		const vertical = theme.style("border", this.#theme.symbols.box.vertical);
 		const overflow = wrapped.length > bodyHeight;
@@ -845,7 +864,7 @@ class TranscriptBrowser implements ExtensionRows {
 		if (hadNotice) this.#notice = undefined;
 		const key = keyName(data);
 		if (key === "escape") {
-			if (this.#filtering && this.#query.length > 0) {
+			if (this.#query.length > 0) {
 				this.#query = "";
 				this.#filtering = false;
 				this.#applyFilter(false);
