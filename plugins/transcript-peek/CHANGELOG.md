@@ -2,6 +2,22 @@
 
 All notable changes to `transcript-peek`. Entries are grouped per package version; the date and short hash in a heading identify the commit that set that version.
 
+## 1.0.0 - 2026-12-17 ([fce1058](https://github.com/nnazinwaogu/omp-plugins/commit/fce1058c01dd15c7de9a21fb656c8f3fa3dbedae))
+
+First stable release: the `/peek` sheet, its rows, folding, filtering, paging, jump keys and `c` copy are the 1.0 interface.
+
+### Added
+
+- MIT `LICENSE`, plus `license` and `repository` fields in the plugin manifest.
+
+### Changed
+
+- The key-hint row switches among full, medium and compact variants so `Esc close` and `c copy` stay visible down to 60 columns.
+
+### Fixed
+
+- `Esc` clears a committed filter before closing; the first press returns to the full list, the second closes.
+
 ## 0.4.0 - 2026-12-16 ([87108d0](https://github.com/nnazinwaogu/omp-plugins/commit/87108d00b4503e3954310b4e0b18310d2fe4389d))
 
 ### Added
