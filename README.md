@@ -17,6 +17,8 @@ The same two steps from inside a session: `/marketplace add nnazinwaogu/omp-plug
 
 It is built against the omp 19 extension API (`@oh-my-pi/pi-tui` subpath imports, `ExtensionRows`, `ui.size()`). omp 19.4 or newer is required; on omp 18 the module fails to load and the session reports a missing export.
 
+Version 1.0 is the first stable release; keys, row roles and the catalog schema follow Semantic Versioning.
+
 ## `/peek`
 
 `/peek` opens a full-screen sheet in the style of `/tree` on the current branch: the row list on the left, the selected row's full text on the right, all inside a themed frame; `Esc` returns to the transcript. It is strictly read-only. The overlay reads `sessionManager.getBranch()` and touches nothing else on the context, so opening, navigating, filtering and closing it leaves the session file, the leaf and the editor exactly as they were.
@@ -87,3 +89,7 @@ plugins/transcript-peek/package.json  plugin manifest, omp.extensions -> ./src/i
 plugins/transcript-peek/CHANGELOG.md version history for the plugin
 plugins/transcript-peek/src/index.ts  /peek: row model, folding, viewport
 ```
+
+## License
+
+[MIT](LICENSE)

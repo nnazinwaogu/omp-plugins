@@ -1,7 +1,13 @@
 {
   "name": "omp-transcript-peek",
-  "version": "0.4.0",
+  "version": "1.0.0",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nnazinwaogu/omp-plugins.git",
+    "directory": "plugins/transcript-peek"
+  },
   "omp": {
     "extensions": [
       "./src/index.ts"
